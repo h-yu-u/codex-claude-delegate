@@ -1,0 +1,216 @@
+#!/usr/bin/env bash
+set -Eeuo pipefail
+
+usage() {
+  cat >&2 <<'USAGE'
+Usage:
+  codex-claude-exec path/to/task.md
+  codex-claude-exec - < path/to/task.md
+
+Common environment variables:
+  CLAUDE_MAX_TURNS=20
+  CLAUDE_MAX_BUDGET_USD=3.00
+  CLAUDE_PERMISSION_MODE=auto
+  CODEX_CLAUDE_BARE=0
+  CODEX_CLAUDE_OUTPUT_FORMAT=json
+  CODEX_CLAUDE_STRICT_MCP=1
+USAGE
+}
+
+if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
+  usage
+  exit 0
+fi
+
+if [[ $# -lt 1 ]]; then
+  usage
+  exit 2
+fi
+
+if ! command -v claude >/dev/null 2>&1; then
+  echo "Error: claude command not found. Install Claude Code first." >&2
+  exit 127
+fi
+
+if [[ -z "${ANTHROPIC_AUTH_TOKEN:-}" && -z "${ANTHROPIC_API_KEY:-}" ]]; then
+  echo "Error: ANTHROPIC_AUTH_TOKEN or ANTHROPIC_API_KEY is not set." >&2
+  exit 2
+fi
+
+START_DIR="$(pwd -P)"
+
+if REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null)"; then
+  REPO_ROOT="$(cd "$REPO_ROOT" && pwd -P)"
+else
+  REPO_ROOT="$START_DIR"
+fi
+
+cd "$REPO_ROOT"
+
+mkdir -p .agent/tmp .agent/logs
+
+STAMP="$(date +%Y%m%d-%H%M%S)"
+RUN_ID="${CODEX_CLAUDE_RUN_ID:-$STAMP}"
+
+resolve_prompt_file() {
+  local f="$1"
+
+  if [[ "$f" == "-" ]]; then
+    local stdin_file=".agent/tmp/claude-stdin-${RUN_ID}.md"
+    cat > "$stdin_file"
+    echo "$REPO_ROOT/$stdin_file"
+    return 0
+  fi
+
+  if [[ "$f" == /* && -f "$f" ]]; then
+    echo "$f"
+    return 0
+  fi
+
+  if [[ -f "$START_DIR/$f" ]]; then
+    echo "$START_DIR/$f"
+    return 0
+  fi
+
+  if [[ -f "$REPO_ROOT/$f" ]]; then
+    echo "$REPO_ROOT/$f"
+    return 0
+  fi
+
+  echo "Error: prompt file not found: $f" >&2
+  exit 2
+}
+
+PROMPT_FILE="$(resolve_prompt_file "$1")"
+
+LOG_JSON="$REPO_ROOT/.agent/logs/claude-${RUN_ID}.json"
+LOG_ERR="$REPO_ROOT/.agent/logs/claude-${RUN_ID}.stderr.log"
+LOG_META="$REPO_ROOT/.agent/logs/claude-${RUN_ID}.meta"
+
+cat > "$LOG_META" <<EOF
+run_id=$RUN_ID
+repo_root=$REPO_ROOT
+start_dir=$START_DIR
+prompt_file=$PROMPT_FILE
+output_json=$LOG_JSON
+stderr_log=$LOG_ERR
+permission_mode=${CLAUDE_PERMISSION_MODE:-auto}
+max_turns=${CLAUDE_MAX_TURNS:-20}
+max_budget_usd=${CLAUDE_MAX_BUDGET_USD:-3.00}
+bare=${CODEX_CLAUDE_BARE:-0}
+strict_mcp=${CODEX_CLAUDE_STRICT_MCP:-1}
+EOF
+
+CLAUDE_QUERY="$(cat <<'EOF'
+Read the task from stdin and execute it in the current repository.
+
+You are the executor in a Codex-controlled workflow.
+Codex is responsible for planning and final review. Your job is to implement the requested code changes.
+
+Rules:
+- Modify only files needed for the task.
+- Keep the diff minimal and reviewable.
+- Do not deploy, publish, rotate secrets, or modify cloud resources.
+- Do not run destructive git commands.
+- Do not print environment variables or secrets.
+- Prefer existing project patterns.
+- Run only safe local checks when useful.
+- At the end, summarize changed files, tests/checks run, and anything Codex should review.
+EOF
+)"
+
+APPEND_SYSTEM_PROMPT="$(cat <<'EOF'
+You are being called by Codex CLI through a global wrapper.
+Treat the stdin content as the only delegated task.
+Do not ask the human for clarification unless the task is impossible without it.
+Do not make unrelated refactors.
+Do not claim success unless implementation work is actually complete.
+EOF
+)"
+
+BARE_ARG=""
+
+if [[ "${CODEX_CLAUDE_BARE:-0}" == "1" ]]; then
+
+  BARE_ARG="--bare"
+
+fi
+
+STRICT_MCP_ARG=""
+
+if [[ "${CODEX_CLAUDE_STRICT_MCP:-1}" == "1" ]]; then
+
+  STRICT_MCP_ARG="--strict-mcp-config"
+
+fi
+
+set +e
+
+cat "$PROMPT_FILE" | claude ${BARE_ARG:+$BARE_ARG} \
+  -p "$CLAUDE_QUERY" \
+  --append-system-prompt "$APPEND_SYSTEM_PROMPT" \
+  --permission-mode "${CLAUDE_PERMISSION_MODE:-auto}" \
+  --tools "Bash,Read,Edit,Write,MultiEdit,Glob,Grep,LS" \
+  --allowedTools \
+    "Read,Edit,Write,MultiEdit,Glob,Grep,LS" \
+    "Bash(pwd)" \
+    "Bash(ls)" \
+    "Bash(ls *)" \
+    "Bash(git status)" \
+    "Bash(git status *)" \
+    "Bash(git diff)" \
+    "Bash(git diff *)" \
+    "Bash(git grep *)" \
+    "Bash(git ls-files *)" \
+    "Bash(pytest *)" \
+    "Bash(python -m pytest *)" \
+    "Bash(npm test)" \
+    "Bash(npm run test)" \
+    "Bash(npm run test *)" \
+    "Bash(pnpm test)" \
+    "Bash(pnpm run test)" \
+    "Bash(pnpm run test *)" \
+    "Bash(yarn test)" \
+    "Bash(go test *)" \
+    "Bash(cargo test *)" \
+    "Bash(make test)" \
+  --disallowedTools \
+    "Bash(rm)" \
+    "Bash(rm *)" \
+    "Bash(sudo *)" \
+    "Bash(chmod *)" \
+    "Bash(chown *)" \
+    "Bash(curl *)" \
+    "Bash(wget *)" \
+    "Bash(ssh *)" \
+    "Bash(scp *)" \
+    "Bash(kubectl *)" \
+    "Bash(terraform *)" \
+    "Bash(aws *)" \
+    "Bash(gcloud *)" \
+    "Bash(az *)" \
+    "Bash(docker *)" \
+    "Bash(gh release *)" \
+    "Bash(git checkout *)" \
+    "Bash(git reset *)" \
+    "Bash(git clean *)" \
+    "Bash(git commit *)" \
+    "Bash(git push *)" \
+  ${STRICT_MCP_ARG:+$STRICT_MCP_ARG} \
+  --max-turns "${CLAUDE_MAX_TURNS:-20}" \
+  --max-budget-usd "${CLAUDE_MAX_BUDGET_USD:-3.00}" \
+  --output-format "${CODEX_CLAUDE_OUTPUT_FORMAT:-json}" \
+  --no-session-persistence \
+  2> >(tee "$LOG_ERR" >&2) \
+  | tee "$LOG_JSON"
+
+CLAUDE_STATUS=${PIPESTATUS[1]}
+
+set -e
+
+echo "Claude stdout/json log: $LOG_JSON" >&2
+echo "Claude stderr log:     $LOG_ERR" >&2
+echo "Claude run metadata:   $LOG_META" >&2
+
+exit "$CLAUDE_STATUS"
+
